@@ -24,6 +24,8 @@ LOG_MODULE_REGISTER(main);
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/settings/settings.h>
+
 enum q_type
 {
 	CMD_LIGHT_PIXEL,
@@ -211,6 +213,35 @@ static void bt_ready(void)
 	start_advertising();
 }
 
+static int count_found(void)
+{
+	int count = 0;
+	for (int i = 0; i < STRIP_NUM_PIXELS; i++)
+	{
+		if (map_live[i][0] != 0 || map_live[i][1] != 0 || map_live[i][2] != 0)
+		{
+			count++;
+		}
+	}
+	return count;
+}
+static int tree_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
+{
+	const char *next;
+	if (!settings_name_steq(name, "map", &next) || next)
+	{
+		return -ENOENT;
+	}
+	if (len != sizeof(map_live))
+	{
+		return -EINVAL;
+	}
+	int read = read_cb(cb_arg, map_live, sizeof(map_live));
+	return read < 0 ? read : 0;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(tree, "tree", NULL, tree_set, NULL, NULL);
+
 int main(void)
 {
 	int rc;
@@ -224,8 +255,18 @@ int main(void)
 		LOG_ERR("LED strip device %s is not ready", strip->name);
 		return 0;
 	}
-
 	int err;
+	err = settings_subsys_init();
+	if (err)
+	{
+		LOG_WRN("Error initing settings subsys, %d", err);
+	}
+	err = settings_load();
+	if (err)
+	{
+		LOG_WRN("Error loading settings, %d", err);
+	}
+	LOG_INF("map loaded: %d found", count_found());
 
 	err = bt_enable(NULL);
 	if (err != 0)
@@ -254,6 +295,15 @@ int main(void)
 				break;
 			case CMD_COMMIT_MAP:
 				memcpy(map_live, map_staging, sizeof(map_live));
+				err = settings_save_one("tree/map", map_live, sizeof(map_live));
+				if (err)
+				{
+					LOG_ERR("write error: %d", err);
+				}
+				else
+				{
+					LOG_INF("map committed: %d found", count_found());
+				}
 				break;
 			case CMD_SET_PATTERN:
 				break;
