@@ -3,6 +3,10 @@
 		{
 			"name": "frdm_mcxw71_blank",
 			"path": "frdm_mcxw71_blank"
+		},
+		{
+			"name": "docs (phone page)",
+			"path": "docs"
 		}
 	]
 }
