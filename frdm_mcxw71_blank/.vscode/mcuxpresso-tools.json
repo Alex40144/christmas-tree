@@ -1,0 +1,12 @@
+{
+  "version": "26.10.1",
+  "toolchainPath": "C:\\Users\\alex\\zephyr-sdk-1.0.1",
+  "linkedProjects": [],
+  "trustZoneType": "none",
+  "multicoreType": "none",
+  "projectType": "zephyr-workspace",
+  "sdk": {
+    "version": "4.5.99",
+    "path": "z:\\christmas-tree"
+  }
+}

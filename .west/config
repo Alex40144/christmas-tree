@@ -1,0 +1,7 @@
+[manifest]
+path = frdm_mcxw71_blank
+file = west.yml
+
+[zephyr]
+base = zephyr
+
