@@ -18,7 +18,7 @@ const connect = async () => {
   }
 };
 
-const write = async () => {
+const lightPixel = async () => {
   if (lightChar == null) {
     el.textContent = "Not Connected";
     return;
