@@ -19,10 +19,11 @@ const MAP_DATA_UUID = "55555555-1234-5678-1234-56789abcdef6";
 //   byte 1      period, 100 ms units, 1..255 (bigger = slower)
 //   then effect-specific. Wipe:
 //   byte 2      direction 0 = down, 1 = up, 2 = bounce
-//   bytes 3-5   start colour R G B
-//   bytes 6-8   mid colour   R G B
-//   bytes 9-11  end colour   R G B
-//   bytes 12-19 spare (sent as 0)
+//   byte 3      band width: half the band's thickness in map units, 1..255
+//   bytes 4-6   start colour R G B
+//   bytes 7-9   mid colour   R G B
+//   bytes 10-12 end colour   R G B
+//   bytes 13-19 spare (sent as 0)
 // The board rejects a write that isn't exactly 20 bytes or fails its checks.
 const PATTERN_UUID = "55555555-1234-5678-1234-56789abcdef7";
 const PATTERN_LEN = 20;
@@ -381,9 +382,10 @@ function encodePattern() {
   bytes[0] = Number($("pat-effect").value);
   bytes[1] = Math.min(255, Math.max(1, Math.round(seconds * 10)));
   bytes[2] = Number($("pat-direction").value);
-  bytes.set(hexToRgb($("pat-c1").value), 3);
-  bytes.set(hexToRgb($("pat-c2").value), 6);
-  bytes.set(hexToRgb($("pat-c3").value), 9);
+  bytes[3] = Math.min(255, Math.max(1, Math.round(Number($("pat-width").value))));
+  bytes.set(hexToRgb($("pat-c1").value), 4);
+  bytes.set(hexToRgb($("pat-c2").value), 7);
+  bytes.set(hexToRgb($("pat-c3").value), 10);
   return bytes;
 }
 
@@ -392,9 +394,10 @@ function showPattern(bytes) {
   $("pat-effect").value = String(bytes[0]);
   $("pat-period").value = (bytes[1] / 10).toFixed(1);
   $("pat-direction").value = String(bytes[2]);
-  $("pat-c1").value = rgbToHex(bytes[3], bytes[4], bytes[5]);
-  $("pat-c2").value = rgbToHex(bytes[6], bytes[7], bytes[8]);
-  $("pat-c3").value = rgbToHex(bytes[9], bytes[10], bytes[11]);
+  $("pat-width").value = String(bytes[3]);
+  $("pat-c1").value = rgbToHex(bytes[4], bytes[5], bytes[6]);
+  $("pat-c2").value = rgbToHex(bytes[7], bytes[8], bytes[9]);
+  $("pat-c3").value = rgbToHex(bytes[10], bytes[11], bytes[12]);
 }
 
 async function readPattern() {
@@ -406,7 +409,7 @@ async function readPattern() {
       return;
     }
     showPattern(bytes);
-    setPatternStatus(`Read from tree: ${Array.from(bytes.subarray(0, 12)).join(" ")}`);
+    setPatternStatus(`Read from tree: ${Array.from(bytes.subarray(0, 13)).join(" ")}`);
   } catch (e) {
     setPatternStatus("Read failed: " + e.message);
   }
@@ -416,7 +419,7 @@ async function applyPattern() {
   const bytes = encodePattern();
   try {
     await gattWrite(patternChar, bytes);
-    setPatternStatus(`Sent: ${Array.from(bytes.subarray(0, 12)).join(" ")}`);
+    setPatternStatus(`Sent: ${Array.from(bytes.subarray(0, 13)).join(" ")}`);
   } catch (e) {
     // The board answers a bad value with an ATT error, which Chrome reports here.
     setPatternStatus("Tree rejected it: " + e.message);

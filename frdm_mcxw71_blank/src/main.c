@@ -50,24 +50,18 @@ struct pattern
 {
 	uint8_t id;
 	uint8_t period;
-	uint8_t var1;
-	uint8_t var2;
-	uint8_t var3;
-	uint8_t var4;
-	uint8_t var5;
-	uint8_t var6;
-	uint8_t var7;
-	uint8_t var8;
-	uint8_t var9;
-	uint8_t var10;
-	uint8_t var11;
-	uint8_t var12;
-	uint8_t var13;
-	uint8_t var14;
-	uint8_t var15;
-	uint8_t var16;
-	uint8_t var17;
-	uint8_t var18;
+	union
+	{
+		uint8_t raw[18];
+		struct wipe_params
+		{
+			uint8_t direction, width;
+
+			uint8_t start_r, start_g, start_b;
+			uint8_t mid_r, mid_g, mid_b;
+			uint8_t end_r, end_g, end_b;
+		} wipe;
+	} params;
 };
 
 K_MSGQ_DEFINE(q, sizeof(struct q_msg), 8, 4);
@@ -182,8 +176,13 @@ bool pattern_valid(const struct pattern *p)
 	{
 	case 0:
 		// wipe
-		if (p->var1 > 2) // direction
+		if (p->params.wipe.direction > 2)
 		{
+			return false;
+		}
+		if (p->params.wipe.width == 0)
+		{
+			// divide by 0 case.
 			return false;
 		}
 		break;
@@ -200,17 +199,22 @@ static struct pattern pattern_staging;
 static struct pattern pattern_live = {
 	.id = 0,	  /* 0 = wipe */
 	.period = 30, /* x 100 ms = 3 s */
-	.var1 = 0,	  /* direction: 0 = down, 1 = up, 2 = bounce */
-	.var2 = 255,  /* start colour R */
-	.var3 = 0,	  /*              G */
-	.var4 = 0,	  /*              B */
-	.var5 = 0,	  /* mid colour   R */
-	.var6 = 255,  /*              G */
-	.var7 = 0,	  /*              B */
-	.var8 = 0,	  /* end colour   R */
-	.var9 = 0,	  /*              G */
-	.var10 = 255, /*              B */
-				  /* var11..var18 not named, so they start as 0 (spare) */
+	.params = {
+		.wipe = {
+			.direction = 0, /* 0 = down, 1 = up, 2 = bounce */
+			.width = 30,	/* half the band's thickness, map units (0-255) */
+			.start_r = 255,
+			.start_g = 0,
+			.start_b = 0,
+			.mid_r = 0,
+			.mid_g = 255,
+			.mid_b = 0,
+			.end_r = 0,
+			.end_g = 0,
+			.end_b = 255,
+			/* the remaining spare bytes aren't named, so they start as 0 */
+		},
+	},
 };
 static ssize_t write_pattern_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 								 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
@@ -378,24 +382,98 @@ static int tree_set(const char *name, size_t len, settings_read_cb read_cb, void
 	return -ENOENT;
 }
 
-#define MAX_BRIGHTNESS 100	/* cap for any colour channel an effect draws (0-255) */
-#define WIPE_PERIOD_MS 3000 /* time for one top-to-bottom pass */
-#define WIPE_WIDTH 30		/* half the band's thickness, in map units (0-255) */
+#define MAX_BRIGHTNESS 100 /* cap for any colour channel an effect draws (0-255) */
 
-/* Wipe: a green band moves down the tree, brightest at its centre and
- * fading to off at its edges. Fills pixels[]; the caller sends it.
+enum wipe_direction
+{
+	WIPE_DOWN = 0,
+	WIPE_UP = 1,
+	WIPE_BOUNCE = 2, /* down then back up; each leg takes one period */
+};
+
+/* Blend one colour channel from a to b. t runs 0..255: 0 gives a, 255 gives b.
+ * Signed maths because (b - a) is negative when the channel fades down.
+ */
+static int32_t blend(int32_t a, int32_t b, int32_t t)
+{
+	return a + ((b - a) * t) / 255;
+}
+
+/* Wipe: a band moves along the tree's height, brightest at its centre and
+ * fading to off at its edges. Its colour changes as it travels:
+ * start colour -> mid colour (halfway) -> end colour.
+ * Settings come from pattern_live (already validated: period and width > 0).
+ * Fills pixels[]; the caller sends it.
  */
 static void draw_wipe(int64_t now)
 {
-	/* The band's centre starts WIPE_WIDTH above the top (255) and ends
-	 * WIPE_WIDTH below the bottom (0), so it fully enters and leaves.
-	 * All maths is signed: centre goes negative near the end of a pass.
-	 */
-	const int32_t start = 255 + WIPE_WIDTH;
-	const int32_t travel = 255 + 2 * WIPE_WIDTH;
-	int32_t phase = (int32_t)(now % WIPE_PERIOD_MS);			/* 0 .. period-1 */
-	int32_t centre = start - (phase * travel) / WIPE_PERIOD_MS; /* multiply first */
+	const int32_t width = pattern_live.params.wipe.width;
+	const int32_t period_ms = pattern_live.period * 100; /* up to 25500: too big for uint8_t */
+	const uint8_t direction = pattern_live.params.wipe.direction;
 
+	/* The band's centre travels from width above the top (255) to width
+	 * below the bottom (0), so it fully enters and fully leaves the tree.
+	 */
+	const int32_t travel = 255 + 2 * width;
+
+	/* --- Where is the band, once per frame ------------------------------ */
+	bool going_up;
+	int32_t phase;
+	if (direction == WIPE_BOUNCE)
+	{
+		/* Two legs per cycle: first period down, second period up. */
+		phase = (int32_t)(now % (2 * period_ms));
+		going_up = phase >= period_ms;
+		if (going_up)
+		{
+			phase -= period_ms;
+		}
+	}
+	else
+	{
+		phase = (int32_t)(now % period_ms);
+		going_up = (direction == WIPE_UP);
+	}
+
+	/* How far along this leg the band is, in map units (0..travel). */
+	int32_t pos = (phase * travel) / period_ms; /* multiply first */
+	int32_t centre = going_up ? (-width + pos) : (255 + width - pos);
+
+	/* --- What colour is the band, once per frame ------------------------ */
+	/* t = 0..255 through the colour sequence. For down and up, the start
+	 * colour is wherever the band begins. For bounce, the colour follows
+	 * height (start colour at the top, end at the bottom), so it fades
+	 * smoothly back through the sequence on the way up.
+	 */
+	int32_t t = (pos * 255) / travel;
+	if (direction == WIPE_BOUNCE && going_up)
+	{
+		t = 255 - t;
+	}
+
+	/* Short name for the wipe settings. The wipe struct has no type name of
+	 * its own, so __typeof__ (a GCC extension) borrows it from the variable.
+	 */
+	const __typeof__(pattern_live.params.wipe) *w = &pattern_live.params.wipe;
+	int32_t r, g, b;
+	if (t < 128)
+	{
+		/* first half: start -> mid. Scale t 0..127 to 0..255. */
+		int32_t k = (t * 255) / 127;
+		r = blend(w->start_r, w->mid_r, k);
+		g = blend(w->start_g, w->mid_g, k);
+		b = blend(w->start_b, w->mid_b, k);
+	}
+	else
+	{
+		/* second half: mid -> end. Scale t 128..255 to 0..255. */
+		int32_t k = ((t - 128) * 255) / 127;
+		r = blend(w->mid_r, w->end_r, k);
+		g = blend(w->mid_g, w->end_g, k);
+		b = blend(w->mid_b, w->end_b, k);
+	}
+
+	/* --- Draw: the same colour for every pixel, faded by distance -------- */
 	for (int i = 0; i < STRIP_NUM_PIXELS; i++)
 	{
 		pixels[i] = (struct led_rgb){0}; /* off unless the band says otherwise */
@@ -407,13 +485,20 @@ static void draw_wipe(int64_t now)
 
 		int32_t y = map_live[i][1];
 		int32_t d = abs(y - centre);
-		if (d >= WIPE_WIDTH)
+		if (d >= width)
 		{
 			continue;
 		}
 
-		/* Linear fade: MAX_BRIGHTNESS at d = 0, 0 at d = WIPE_WIDTH. */
-		pixels[i].g = (uint8_t)(MAX_BRIGHTNESS * (WIPE_WIDTH - d) / WIPE_WIDTH);
+		/* fade: width at the centre, 0 at the edge.
+		 * Channel = colour * fade/width * MAX_BRIGHTNESS/255.
+		 * Biggest product: 255 * 255 * 100 = 6.5 million, fine for int32_t.
+		 */
+		int32_t fade = width - d;
+		int32_t scale = 255 * width;
+		pixels[i].r = (uint8_t)((r * fade * MAX_BRIGHTNESS) / scale);
+		pixels[i].g = (uint8_t)((g * fade * MAX_BRIGHTNESS) / scale);
+		pixels[i].b = (uint8_t)((b * fade * MAX_BRIGHTNESS) / scale);
 	}
 }
 
