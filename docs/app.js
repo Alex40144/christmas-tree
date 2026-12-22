@@ -1,27 +1,390 @@
-const serviceUUID = "55555555-1234-5678-1234-56789abcdef5";
-const characteristicUUID = "55555555-1234-5678-1234-56789abcdef4";
+"use strict";
 
-let lightChar;
-const el = document.getElementById("status");
+/* ------------------------------------------------------------------ *
+ * Bluetooth protocol. These must match the firmware.
+ * ------------------------------------------------------------------ */
+const SERVICE_UUID = "55555555-1234-5678-1234-56789abcdef5";
 
-const connect = async () => {
+// Write 3 bytes: pixel id (uint16, little-endian), then 1 = on / 0 = off.
+// "On" lights only that pixel; "off" clears the whole strip.
+const LIGHT_UUID = "55555555-1234-5678-1234-56789abcdef4";
+
+// NOT IN THE FIRMWARE YET. Write: start id (uint16 LE), then up to 6 x (x, y, z) bytes.
+const MAP_DATA_UUID = "55555555-1234-5678-1234-56789abcdef6";
+
+// NOT IN THE FIRMWARE YET. Write 1 byte (0x01) = "upload complete, save it".
+const MAP_COMMIT_UUID = "55555555-1234-5678-1234-56789abcdef7";
+
+const NUM_PIXELS = 300;
+const PIXELS_PER_PACKET = 6; // 2 + 6 * 3 = 20 bytes, the default BLE write size
+
+/* ------------------------------------------------------------------ *
+ * Scan settings
+ * ------------------------------------------------------------------ */
+const ANALYSIS_WIDTH = 320; // frames are shrunk to this width before analysis
+const DARK_REFRESH_EVERY = 20; // retake the "all off" frame this often (camera exposure drifts)
+const SPOT_RADIUS = 12; // pixels around the brightest point used to find the centre
+
+/* ------------------------------------------------------------------ *
+ * Page elements and state
+ * ------------------------------------------------------------------ */
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+const overlay = $("overlay");
+const overlayCtx = overlay.getContext("2d");
+
+// Off-screen canvas used to read pixel values out of video frames.
+const work = document.createElement("canvas");
+const workCtx = work.getContext("2d", { willReadFrequently: true });
+
+let device = null;
+let service = null;
+let lightChar = null;
+let cameraOn = false;
+let scanning = false;
+let stopRequested = false;
+
+// The finished map: NUM_PIXELS * 3 bytes (x, y, z). (0, 0, 0) = not found.
+let map = loadSavedMap();
+
+const setStatus = (msg) => ($("status").textContent = msg);
+const setScanStatus = (msg) => ($("scan-status").textContent = msg);
+const setMapStatus = (msg) => ($("map-status").textContent = msg);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* ------------------------------------------------------------------ *
+ * Bluetooth
+ * ------------------------------------------------------------------ */
+
+// Web Bluetooth allows only one GATT operation at a time, so all writes
+// go through this chain and run one after another.
+let gattChain = Promise.resolve();
+function gattWrite(characteristic, bytes) {
+  const result = gattChain.then(() => characteristic.writeValueWithResponse(bytes));
+  gattChain = result.catch(() => {});
+  return result;
+}
+
+async function connect() {
   try {
-    const device = await navigator.bluetooth.requestDevice({
-      filters: [{ services: [serviceUUID] }],
+    setStatus("Choose the tree…");
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE_UUID] }],
     });
-    const server = await device.gatt.connect();
-    const svc = await server.getPrimaryService(serviceUUID);
-    lightChar = await svc.getCharacteristic(characteristicUUID);
-    el.textContent = "Success";
-  } catch (e) {
-    el.textContent = e.message;
-  }
-};
+    device.addEventListener("gattserverdisconnected", onDisconnected);
 
-const lightPixel = async () => {
-  if (lightChar == null) {
-    el.textContent = "Not Connected";
+    setStatus("Connecting…");
+    const server = await device.gatt.connect();
+    service = await server.getPrimaryService(SERVICE_UUID);
+    lightChar = await service.getCharacteristic(LIGHT_UUID);
+    setStatus(`Connected to ${device.name}`);
+  } catch (e) {
+    setStatus("Connect failed: " + e.message);
+  }
+  updateButtons();
+}
+
+function onDisconnected() {
+  service = null;
+  lightChar = null;
+  if (scanning) stopRequested = true;
+  setStatus("Disconnected");
+  updateButtons();
+}
+
+function lightPixel(id, on) {
+  return gattWrite(lightChar, new Uint8Array([id & 0xff, id >> 8, on ? 1 : 0]));
+}
+
+function allOff() {
+  return lightPixel(0, false);
+}
+
+/* ------------------------------------------------------------------ *
+ * Camera
+ * ------------------------------------------------------------------ */
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" }, // rear camera
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    // Analysis and overlay canvases share the video's shape, so a point
+    // found in a frame can be drawn straight onto the overlay.
+    work.width = overlay.width = ANALYSIS_WIDTH;
+    work.height = overlay.height = Math.round(
+      (ANALYSIS_WIDTH * video.videoHeight) / video.videoWidth,
+    );
+    cameraOn = true;
+    setScanStatus("Camera ready");
+  } catch (e) {
+    setScanStatus("Camera failed: " + e.message);
+  }
+  updateButtons();
+}
+
+function nextVideoFrame() {
+  return new Promise((resolve) => {
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => resolve());
+    else setTimeout(resolve, 50);
+  });
+}
+
+// Returns brightness (R + G + B, 0..765) for every point of the shrunken frame.
+function grabBrightness() {
+  const w = work.width;
+  const h = work.height;
+  workCtx.drawImage(video, 0, 0, w, h);
+  const rgba = workCtx.getImageData(0, 0, w, h).data;
+  const out = new Uint16Array(w * h);
+  for (let i = 0, p = 0; i < out.length; i++, p += 4) {
+    out[i] = rgba[p] + rgba[p + 1] + rgba[p + 2];
+  }
+  return out;
+}
+
+// Wait for the LEDs to change and the camera to catch up, then grab a frame.
+// Two fresh frames are skipped so we never analyse one exposed before the change.
+async function grabSettled(settleMs) {
+  await sleep(settleMs);
+  await nextVideoFrame();
+  await nextVideoFrame();
+  return grabBrightness();
+}
+
+// Find the point that got brighter than in the dark frame. Returns {x, y}
+// in analysis-canvas coordinates, or null if nothing got brighter enough.
+function findSpot(frame, dark, threshold) {
+  const w = work.width;
+  const h = work.height;
+
+  let best = 0;
+  let bestIndex = -1;
+  for (let i = 0; i < frame.length; i++) {
+    const diff = frame[i] - dark[i];
+    if (diff > best) {
+      best = diff;
+      bestIndex = i;
+    }
+  }
+  if (best < threshold) return null;
+
+  // Weighted centre of the bright blob around the peak: steadier than the
+  // single brightest point, which can jump around within the glow.
+  const bx = bestIndex % w;
+  const by = Math.floor(bestIndex / w);
+  let sumX = 0;
+  let sumY = 0;
+  let sumW = 0;
+  for (let y = Math.max(0, by - SPOT_RADIUS); y <= Math.min(h - 1, by + SPOT_RADIUS); y++) {
+    for (let x = Math.max(0, bx - SPOT_RADIUS); x <= Math.min(w - 1, bx + SPOT_RADIUS); x++) {
+      const diff = frame[y * w + x] - dark[y * w + x];
+      if (diff >= best / 2) {
+        sumX += x * diff;
+        sumY += y * diff;
+        sumW += diff;
+      }
+    }
+  }
+  return { x: sumX / sumW, y: sumY / sumW };
+}
+
+function drawSpot(spot, isCurrent) {
+  if (!spot) return;
+  overlayCtx.beginPath();
+  overlayCtx.arc(spot.x, spot.y, isCurrent ? 6 : 3, 0, 2 * Math.PI);
+  overlayCtx.strokeStyle = isCurrent ? "#ff0" : "#0f0";
+  overlayCtx.lineWidth = 1.5;
+  overlayCtx.stroke();
+}
+
+/* ------------------------------------------------------------------ *
+ * Scan
+ * ------------------------------------------------------------------ */
+async function scan() {
+  const settleMs = Number($("settle").value) || 300;
+  const threshold = Number($("threshold").value) || 60;
+  const spots = new Array(NUM_PIXELS).fill(null);
+
+  scanning = true;
+  stopRequested = false;
+  updateButtons();
+  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+
+  // Stop the screen sleeping half way through a scan.
+  let wakeLock = null;
+  try {
+    wakeLock = await navigator.wakeLock?.request("screen");
+  } catch {
+    /* not supported: keep tapping the screen */
+  }
+
+  let foundCount = 0;
+  let completed = false;
+  try {
+    let dark = null;
+    let previous = null;
+    for (let n = 0; n < NUM_PIXELS && !stopRequested; n++) {
+      if (n % DARK_REFRESH_EVERY === 0) {
+        await allOff();
+        dark = await grabSettled(settleMs);
+      }
+      await lightPixel(n, true);
+      const spot = findSpot(await grabSettled(settleMs), dark, threshold);
+      spots[n] = spot;
+      if (spot) foundCount++;
+
+      drawSpot(previous, false);
+      drawSpot(spot, true);
+      previous = spot;
+      setScanStatus(`Pixel ${n + 1} / ${NUM_PIXELS}, found ${foundCount}`);
+    }
+    completed = !stopRequested;
+    if (lightChar) await allOff();
+  } catch (e) {
+    setScanStatus("Scan failed: " + e.message);
+  } finally {
+    scanning = false;
+    wakeLock?.release?.();
+  }
+
+  if (completed) {
+    buildMap(spots, foundCount);
+  } else if (stopRequested) {
+    setScanStatus(`Stopped after finding ${foundCount} pixels. Map not changed.`);
+  }
+  updateButtons();
+}
+
+// Turn screen positions into map bytes. Height only: the lowest found pixel
+// gets y = 0 and the highest y = 255. x and z are set to 128 (the trunk axis)
+// because a single view can't measure depth.
+//
+// "Not found" is (0, 0, 0). A found pixel always has x = 128, so it can never
+// be mistaken for "not found", even at y = 0.
+function buildMap(spots, foundCount) {
+  const ys = spots.filter(Boolean).map((s) => s.y);
+  if (ys.length < 2) {
+    setScanStatus(`Only ${ys.length} pixels found. Check the camera view and threshold.`);
     return;
   }
-  await lightChar.writeValueWithResponse(new Uint8Array([0x00, 0x00, 0x01]));
-};
+  const top = Math.min(...ys); // screen y counts downwards, so the top is the smallest
+  const bottom = Math.max(...ys);
+
+  const result = new Uint8Array(NUM_PIXELS * 3); // all zeros = all "not found"
+  spots.forEach((s, n) => {
+    if (!s) return;
+    result[n * 3] = 128;
+    result[n * 3 + 1] = Math.round(((bottom - s.y) / (bottom - top)) * 255);
+    result[n * 3 + 2] = 128;
+  });
+
+  map = result;
+  localStorage.setItem("tree-map", JSON.stringify(Array.from(map)));
+  setScanStatus(`Scan complete: ${foundCount} of ${NUM_PIXELS} pixels found.`);
+  showMapStatus();
+}
+
+function loadSavedMap() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("tree-map"));
+    if (Array.isArray(saved) && saved.length === NUM_PIXELS * 3) return Uint8Array.from(saved);
+  } catch {
+    /* ignore a corrupt saved map */
+  }
+  return null;
+}
+
+function showMapStatus() {
+  if (!map) {
+    setMapStatus("No map yet");
+    return;
+  }
+  let found = 0;
+  for (let n = 0; n < NUM_PIXELS; n++) if (map[n * 3] !== 0) found++;
+  setMapStatus(`Map ready: ${found} of ${NUM_PIXELS} pixels placed (saved on this phone)`);
+}
+
+/* ------------------------------------------------------------------ *
+ * Upload
+ * ------------------------------------------------------------------ */
+async function uploadMap() {
+  try {
+    const dataChar = await service.getCharacteristic(MAP_DATA_UUID);
+    const commitChar = await service.getCharacteristic(MAP_COMMIT_UUID);
+
+    for (let start = 0; start < NUM_PIXELS; start += PIXELS_PER_PACKET) {
+      const count = Math.min(PIXELS_PER_PACKET, NUM_PIXELS - start);
+      const packet = new Uint8Array(2 + count * 3);
+      packet[0] = start & 0xff;
+      packet[1] = start >> 8;
+      packet.set(map.subarray(start * 3, (start + count) * 3), 2);
+      await gattWrite(dataChar, packet);
+      setMapStatus(`Uploading… ${start + count} / ${NUM_PIXELS}`);
+    }
+    await gattWrite(commitChar, new Uint8Array([1]));
+    setMapStatus("Uploaded and saved on the tree");
+  } catch (e) {
+    const hint =
+      e.name === "NotFoundError" ? " (the map characteristics aren't in the firmware yet)" : "";
+    setMapStatus("Upload failed: " + e.message + hint);
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Buttons
+ * ------------------------------------------------------------------ */
+function updateButtons() {
+  const connected = lightChar !== null;
+  $("btn-connect").disabled = connected;
+  $("btn-camera").disabled = cameraOn;
+  $("btn-test-on").disabled = !connected || scanning;
+  $("btn-all-off").disabled = !connected || scanning;
+  $("btn-scan").disabled = !connected || !cameraOn || scanning;
+  $("btn-stop").disabled = !scanning;
+  $("btn-upload").disabled = !connected || !map || scanning;
+}
+
+async function testLight() {
+  const id = Number($("test-pixel").value);
+  if (!(id >= 0 && id < NUM_PIXELS)) {
+    setStatus(`Pixel must be 0 to ${NUM_PIXELS - 1}`);
+    return;
+  }
+  try {
+    await lightPixel(id, true);
+    setStatus(`Pixel ${id} on`);
+  } catch (e) {
+    setStatus("Write failed: " + e.message);
+  }
+}
+
+async function testAllOff() {
+  try {
+    await allOff();
+    setStatus("All off");
+  } catch (e) {
+    setStatus("Write failed: " + e.message);
+  }
+}
+
+$("btn-connect").addEventListener("click", connect);
+$("btn-camera").addEventListener("click", startCamera);
+$("btn-test-on").addEventListener("click", testLight);
+$("btn-all-off").addEventListener("click", testAllOff);
+$("btn-scan").addEventListener("click", scan);
+$("btn-stop").addEventListener("click", () => (stopRequested = true));
+$("btn-upload").addEventListener("click", uploadMap);
+
+if (!navigator.bluetooth) {
+  setStatus("Web Bluetooth isn't available here. Use Chrome on Android.");
+}
+showMapStatus();
+updateButtons();

@@ -1,30 +1,50 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Christmas Tree</title>
+    <link rel="stylesheet" href="style.css?v=1" />
   </head>
   <body>
-    <button
-      onclick="
-        {
-          connect();
-        }
-      "
-    >
-      Connect
-    </button>
-    <button
-      onclick="
-        {
-          lightPixel();
-        }
-      "
-    >
-      Light
-    </button>
-    <p id="status"></p>
-    <script src="app.js"></script>
+    <h1>Christmas Tree</h1>
+
+    <section>
+      <button id="btn-connect">Connect</button>
+      <button id="btn-camera">Start camera</button>
+      <p id="status">Not connected</p>
+    </section>
+
+    <section id="view">
+      <video id="video" autoplay muted playsinline></video>
+      <canvas id="overlay"></canvas>
+    </section>
+
+    <section>
+      <h2>Test</h2>
+      <label>Pixel <input id="test-pixel" type="number" min="0" max="299" value="0" /></label>
+      <button id="btn-test-on">Light</button>
+      <button id="btn-all-off">All off</button>
+    </section>
+
+    <section>
+      <h2>Scan (height only)</h2>
+      <p class="hint">
+        Dim the room, prop the phone so it can't move, and frame the whole tree.
+      </p>
+      <label>Settle time (ms) <input id="settle" type="number" value="300" min="50" step="50" /></label>
+      <label>Threshold <input id="threshold" type="number" value="60" min="5" /></label>
+      <button id="btn-scan">Start scan</button>
+      <button id="btn-stop">Stop</button>
+      <p id="scan-status"></p>
+    </section>
+
+    <section>
+      <h2>Map</h2>
+      <p id="map-status">No map yet</p>
+      <button id="btn-upload">Upload to tree</button>
+    </section>
+
+    <script src="app.js?v=1"></script>
   </body>
 </html>
