@@ -7,7 +7,7 @@ const el = document.getElementById("status");
 const connect = async () => {
   try {
     const device = await navigator.bluetooth.requestDevice({
-      filters: [{ acceptAllDevices: true, services: [serviceUUID] }],
+      filters: [{ services: [serviceUUID] }],
     });
     const server = await device.gatt.connect();
     const svc = await server.getPrimaryService(serviceUUID);

@@ -51,11 +51,6 @@ K_MSGQ_DEFINE(q, sizeof(struct q_msg), 8, 4);
 
 #define RGB(_r, _g, _b) {.r = (_r), .g = (_g), .b = (_b)}
 
-static const struct led_rgb colours[] = {
-	RGB(CONFIG_SAMPLE_LED_BRIGHTNESS, 0x00, 0x00), /* red */
-	RGB(0x00, CONFIG_SAMPLE_LED_BRIGHTNESS, 0x00), /* green */
-	RGB(0x00, 0x00, CONFIG_SAMPLE_LED_BRIGHTNESS), /* blue */
-};
 static const struct led_rgb map_colour = RGB(255, 255, 255);
 #define TREE_SVC_UUID_VAL BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef5)
 
@@ -109,25 +104,64 @@ BT_GATT_SERVICE_DEFINE(vnd_svc,
 											  BT_GATT_PERM_WRITE,
 											  NULL, write_vnd, NULL), );
 
-static void bt_ready(void)
+/* Start (or restart) connectable advertising. Used at boot and after every
+ * disconnect: in Zephyr, advertising stops when a phone connects and does
+ * not come back on its own.
+ */
+static void start_advertising(void)
 {
-	int err;
+	int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
 
-	printk("Bluetooth initialized\n");
-
-	err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
 	if (err)
 	{
-		printk("Advertising failed to start (err %d)\n", err);
+		LOG_ERR("Advertising failed to start (err %d)", err);
 		return;
 	}
 
-	printk("Advertising successfully started\n");
+	LOG_INF("Advertising started");
+}
+
+static void on_connected(struct bt_conn *conn, uint8_t err)
+{
+	if (err)
+	{
+		LOG_WRN("Connection failed (err 0x%02x)", err);
+		return;
+	}
+	LOG_INF("Phone connected");
+}
+
+static void on_disconnected(struct bt_conn *conn, uint8_t reason)
+{
+	/* reason is an HCI error code, e.g. 0x13 = phone closed the link,
+	 * 0x08 = link timed out (out of range).
+	 */
+	LOG_INF("Phone disconnected (reason 0x%02x)", reason);
+}
+
+/* Called once the stack has fully freed a finished connection. This is the
+ * earliest point where advertising can be restarted successfully (doing it
+ * in on_disconnected can fail because the old connection is still in use).
+ */
+static void on_recycled(void)
+{
+	start_advertising();
+}
+
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+	.connected = on_connected,
+	.disconnected = on_disconnected,
+	.recycled = on_recycled,
+};
+
+static void bt_ready(void)
+{
+	LOG_INF("Bluetooth initialized");
+	start_advertising();
 }
 
 int main(void)
 {
-	size_t color = 0;
 	int rc;
 
 	if (device_is_ready(strip))
@@ -158,10 +192,10 @@ int main(void)
 		err = k_msgq_get(&q, &got, K_MSEC(20));
 		if (err == 0)
 		{
-			memset(&pixels, 0x00, sizeof(pixels));
 			switch (got.type)
 			{
 			case CMD_LIGHT_PIXEL:
+				memset(&pixels, 0x00, sizeof(pixels));
 				if (got.state)
 				{
 					pixels[got.data] = map_colour;
