@@ -46,6 +46,30 @@ enum mode
 	MODE_MAPPING
 };
 
+struct pattern
+{
+	uint8_t id;
+	uint8_t period;
+	uint8_t var1;
+	uint8_t var2;
+	uint8_t var3;
+	uint8_t var4;
+	uint8_t var5;
+	uint8_t var6;
+	uint8_t var7;
+	uint8_t var8;
+	uint8_t var9;
+	uint8_t var10;
+	uint8_t var11;
+	uint8_t var12;
+	uint8_t var13;
+	uint8_t var14;
+	uint8_t var15;
+	uint8_t var16;
+	uint8_t var17;
+	uint8_t var18;
+};
+
 K_MSGQ_DEFINE(q, sizeof(struct q_msg), 8, 4);
 
 #define STRIP_NODE DT_ALIAS(led_strip)
@@ -145,11 +169,89 @@ static ssize_t write_map_vnd(struct bt_conn *conn, const struct bt_gatt_attr *at
 	next_start += count;
 	return len; /* tells the stack "accepted" */
 }
+
+bool pattern_valid(const struct pattern *p)
+{
+	if (p->period == 0)
+	{
+		// this will cause divide by 0 errors so don't do it!
+		return false;
+	}
+
+	switch (p->id)
+	{
+	case 0:
+		// wipe
+		if (p->var1 > 2) // direction
+		{
+			return false;
+		}
+		break;
+	default:
+		return false;
+	}
+	return true;
+}
+
+static struct pattern pattern_staging;
+/* Built-in default: used on first boot, or if the saved pattern is missing
+ * or fails validation. Wipe, 3 s per pass, top to bottom, red -> green -> blue.
+ */
+static struct pattern pattern_live = {
+	.id = 0,	  /* 0 = wipe */
+	.period = 30, /* x 100 ms = 3 s */
+	.var1 = 0,	  /* direction: 0 = down, 1 = up, 2 = bounce */
+	.var2 = 255,  /* start colour R */
+	.var3 = 0,	  /*              G */
+	.var4 = 0,	  /*              B */
+	.var5 = 0,	  /* mid colour   R */
+	.var6 = 255,  /*              G */
+	.var7 = 0,	  /*              B */
+	.var8 = 0,	  /* end colour   R */
+	.var9 = 0,	  /*              G */
+	.var10 = 255, /*              B */
+				  /* var11..var18 not named, so they start as 0 (spare) */
+};
+static ssize_t write_pattern_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+								 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	const struct pattern *p = buf;
+
+	if (offset != 0 || len != 20)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+	if (!pattern_valid(p))
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+	}
+
+	memcpy(&pattern_staging, p, len);
+
+	struct q_msg m = {.type = CMD_SET_PATTERN, .data = 0, .state = 0};
+	int err = k_msgq_put(&q, &m, K_NO_WAIT);
+	if (err != 0)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
+	}
+	return len;
+}
+
+static ssize_t read_pattern_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+								void *buf, uint16_t len, uint16_t offset)
+{
+	const ssize_t bytes_read = bt_gatt_attr_read(conn, attr, buf, len, offset, &pattern_live, sizeof(pattern_live));
+
+	return bytes_read;
+}
 static const struct bt_uuid_128 led_rqst_cmd_uuid = BT_UUID_INIT_128(
 	BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef4));
 
 static const struct bt_uuid_128 map_write_cmd_uuid = BT_UUID_INIT_128(
 	BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef6));
+
+static const struct bt_uuid_128 pattern_cmd_uuid = BT_UUID_INIT_128(
+	BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef7));
 
 static const struct bt_uuid_128 tree_svc_uuid = BT_UUID_INIT_128(TREE_SVC_UUID_VAL);
 
@@ -162,7 +264,11 @@ BT_GATT_SERVICE_DEFINE(vnd_svc,
 					   BT_GATT_CHARACTERISTIC(&map_write_cmd_uuid.uuid,
 											  BT_GATT_CHRC_WRITE,
 											  BT_GATT_PERM_WRITE,
-											  NULL, write_map_vnd, NULL), );
+											  NULL, write_map_vnd, NULL),
+					   BT_GATT_CHARACTERISTIC(&pattern_cmd_uuid.uuid,
+											  BT_GATT_CHRC_WRITE | BT_GATT_CHRC_READ,
+											  BT_GATT_PERM_WRITE | BT_GATT_PERM_READ,
+											  read_pattern_vnd, write_pattern_vnd, NULL), );
 
 /* Start (or restart) connectable advertising. Used at boot and after every
  * disconnect: in Zephyr, advertising stops when a phone connects and does
@@ -241,16 +347,35 @@ static int count_found(void)
 static int tree_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
 	const char *next;
-	if (!settings_name_steq(name, "map", &next) || next)
+	if (settings_name_steq(name, "map", &next) && !next)
 	{
-		return -ENOENT;
+		if (len != sizeof(map_live))
+		{
+			return -EINVAL;
+		}
+		int read = read_cb(cb_arg, map_live, sizeof(map_live));
+		return read < 0 ? read : 0;
 	}
-	if (len != sizeof(map_live))
+	else if (settings_name_steq(name, "pattern", &next) && !next)
 	{
-		return -EINVAL;
+		if (len != sizeof(pattern_live))
+		{
+			return -EINVAL;
+		}
+		struct pattern pattern_temp;
+		int read = read_cb(cb_arg, &pattern_temp, sizeof(pattern_live));
+		if (read < 0)
+		{
+			return read;
+		}
+		if (!pattern_valid(&pattern_temp))
+		{
+			return -EINVAL;
+		}
+		pattern_live = pattern_temp;
+		return 0;
 	}
-	int read = read_cb(cb_arg, map_live, sizeof(map_live));
-	return read < 0 ? read : 0;
+	return -ENOENT;
 }
 
 #define MAX_BRIGHTNESS 100	/* cap for any colour channel an effect draws (0-255) */
@@ -362,6 +487,17 @@ int main(void)
 				}
 				break;
 			case CMD_SET_PATTERN:
+				pattern_live = pattern_staging;
+				err = settings_save_one("tree/pattern", &pattern_live, sizeof(pattern_live));
+				if (err)
+				{
+					LOG_ERR("write error: %d", err);
+				}
+				else
+				{
+					LOG_INF("pattern committed: %d", pattern_staging.id);
+					current_mode = MODE_PATTERN;
+				}
 				break;
 			default:
 				LOG_INF("Unknown command");
@@ -381,7 +517,11 @@ int main(void)
 			}
 			if (current_mode == MODE_PATTERN)
 			{
-				draw_wipe(k_uptime_get());
+				switch (pattern_live.id)
+				{
+				case 0:
+					draw_wipe(k_uptime_get());
+				}
 				rc = led_strip_update_rgb(strip, pixels, STRIP_NUM_PIXELS);
 				if (rc)
 				{

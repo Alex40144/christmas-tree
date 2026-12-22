@@ -21,6 +21,20 @@ input {
   font-size: 1rem;
 }
 
+select {
+  font-size: 1rem;
+}
+
+.colours {
+  display: flex;
+  gap: 1em;
+}
+
+.colours input {
+  width: 3em;
+  height: 2em;
+}
+
 .hint {
   color: #555;
   font-size: 0.9rem;

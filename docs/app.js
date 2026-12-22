@@ -14,6 +14,19 @@ const LIGHT_UUID = "55555555-1234-5678-1234-56789abcdef4";
 // by itself once pixel 299 has arrived (no separate commit write).
 const MAP_DATA_UUID = "55555555-1234-5678-1234-56789abcdef6";
 
+// Read/write the 20-byte pattern settings:
+//   byte 0      effect id (0 = wipe)
+//   byte 1      period, 100 ms units, 1..255 (bigger = slower)
+//   then effect-specific. Wipe:
+//   byte 2      direction 0 = down, 1 = up, 2 = bounce
+//   bytes 3-5   start colour R G B
+//   bytes 6-8   mid colour   R G B
+//   bytes 9-11  end colour   R G B
+//   bytes 12-19 spare (sent as 0)
+// The board rejects a write that isn't exactly 20 bytes or fails its checks.
+const PATTERN_UUID = "55555555-1234-5678-1234-56789abcdef7";
+const PATTERN_LEN = 20;
+
 const NUM_PIXELS = 300;
 const PIXELS_PER_PACKET = 6; // 2 + 6 * 3 = 20 bytes, the default BLE write size
 
@@ -39,6 +52,7 @@ const workCtx = work.getContext("2d", { willReadFrequently: true });
 let device = null;
 let service = null;
 let lightChar = null;
+let patternChar = null; // stays null on older firmware without the characteristic
 let cameraOn = false;
 let scanning = false;
 let stopRequested = false;
@@ -49,6 +63,7 @@ let map = loadSavedMap();
 const setStatus = (msg) => ($("status").textContent = msg);
 const setScanStatus = (msg) => ($("scan-status").textContent = msg);
 const setMapStatus = (msg) => ($("map-status").textContent = msg);
+const setPatternStatus = (msg) => ($("pat-status").textContent = msg);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /* ------------------------------------------------------------------ *
@@ -60,6 +75,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let gattChain = Promise.resolve();
 function gattWrite(characteristic, bytes) {
   const result = gattChain.then(() => characteristic.writeValueWithResponse(bytes));
+  gattChain = result.catch(() => {});
+  return result;
+}
+function gattRead(characteristic) {
+  const result = gattChain.then(() => characteristic.readValue());
   gattChain = result.catch(() => {});
   return result;
 }
@@ -77,6 +97,14 @@ async function connect() {
     service = await server.getPrimaryService(SERVICE_UUID);
     lightChar = await service.getCharacteristic(LIGHT_UUID);
     setStatus(`Connected to ${device.name}`);
+
+    try {
+      patternChar = await service.getCharacteristic(PATTERN_UUID);
+    } catch {
+      patternChar = null;
+      setPatternStatus("This firmware has no pattern settings yet");
+    }
+    if (patternChar) await readPattern(); // show what the tree is running now
   } catch (e) {
     setStatus("Connect failed: " + e.message);
   }
@@ -86,6 +114,7 @@ async function connect() {
 function onDisconnected() {
   service = null;
   lightChar = null;
+  patternChar = null;
   if (scanning) stopRequested = true;
   setStatus("Disconnected");
   updateButtons();
@@ -339,6 +368,62 @@ async function uploadMap() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Pattern settings
+ * ------------------------------------------------------------------ */
+const hexToRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const rgbToHex = (r, g, b) => "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+
+// Form -> 20 bytes. Only sent when Apply is pressed, so dragging a colour
+// picker doesn't cause a flood of writes (each one is saved to flash).
+function encodePattern() {
+  const bytes = new Uint8Array(PATTERN_LEN); // spare bytes stay 0
+  const seconds = Number($("pat-period").value);
+  bytes[0] = Number($("pat-effect").value);
+  bytes[1] = Math.min(255, Math.max(1, Math.round(seconds * 10)));
+  bytes[2] = Number($("pat-direction").value);
+  bytes.set(hexToRgb($("pat-c1").value), 3);
+  bytes.set(hexToRgb($("pat-c2").value), 6);
+  bytes.set(hexToRgb($("pat-c3").value), 9);
+  return bytes;
+}
+
+// 20 bytes -> form.
+function showPattern(bytes) {
+  $("pat-effect").value = String(bytes[0]);
+  $("pat-period").value = (bytes[1] / 10).toFixed(1);
+  $("pat-direction").value = String(bytes[2]);
+  $("pat-c1").value = rgbToHex(bytes[3], bytes[4], bytes[5]);
+  $("pat-c2").value = rgbToHex(bytes[6], bytes[7], bytes[8]);
+  $("pat-c3").value = rgbToHex(bytes[9], bytes[10], bytes[11]);
+}
+
+async function readPattern() {
+  try {
+    const view = await gattRead(patternChar);
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    if (bytes.length !== PATTERN_LEN) {
+      setPatternStatus(`Tree sent ${bytes.length} bytes, expected ${PATTERN_LEN}`);
+      return;
+    }
+    showPattern(bytes);
+    setPatternStatus(`Read from tree: ${Array.from(bytes.subarray(0, 12)).join(" ")}`);
+  } catch (e) {
+    setPatternStatus("Read failed: " + e.message);
+  }
+}
+
+async function applyPattern() {
+  const bytes = encodePattern();
+  try {
+    await gattWrite(patternChar, bytes);
+    setPatternStatus(`Sent: ${Array.from(bytes.subarray(0, 12)).join(" ")}`);
+  } catch (e) {
+    // The board answers a bad value with an ATT error, which Chrome reports here.
+    setPatternStatus("Tree rejected it: " + e.message);
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * Buttons
  * ------------------------------------------------------------------ */
 function updateButtons() {
@@ -350,6 +435,8 @@ function updateButtons() {
   $("btn-scan").disabled = !connected || !cameraOn || scanning;
   $("btn-stop").disabled = !scanning;
   $("btn-upload").disabled = !connected || !map || scanning;
+  $("btn-pat-read").disabled = !patternChar || scanning;
+  $("btn-pat-apply").disabled = !patternChar || scanning;
 }
 
 async function testLight() {
@@ -382,6 +469,8 @@ $("btn-all-off").addEventListener("click", testAllOff);
 $("btn-scan").addEventListener("click", scan);
 $("btn-stop").addEventListener("click", () => (stopRequested = true));
 $("btn-upload").addEventListener("click", uploadMap);
+$("btn-pat-read").addEventListener("click", readPattern);
+$("btn-pat-apply").addEventListener("click", applyPattern);
 
 if (!navigator.bluetooth) {
   setStatus("Web Bluetooth isn't available here. Use Chrome on Android.");
