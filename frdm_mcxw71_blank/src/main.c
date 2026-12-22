@@ -7,6 +7,7 @@
  */
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define LOG_LEVEL 4
@@ -37,6 +38,12 @@ struct q_msg
 	enum q_type type;
 	uint16_t data;
 	uint8_t state;
+};
+
+enum mode
+{
+	MODE_PATTERN,
+	MODE_MAPPING
 };
 
 K_MSGQ_DEFINE(q, sizeof(struct q_msg), 8, 4);
@@ -213,12 +220,18 @@ static void bt_ready(void)
 	start_advertising();
 }
 
+/* A pixel counts as found unless its map entry is (0, 0, 0). */
+static bool pixel_found(int i)
+{
+	return map_live[i][0] != 0 || map_live[i][1] != 0 || map_live[i][2] != 0;
+}
+
 static int count_found(void)
 {
 	int count = 0;
 	for (int i = 0; i < STRIP_NUM_PIXELS; i++)
 	{
-		if (map_live[i][0] != 0 || map_live[i][1] != 0 || map_live[i][2] != 0)
+		if (pixel_found(i))
 		{
 			count++;
 		}
@@ -240,10 +253,50 @@ static int tree_set(const char *name, size_t len, settings_read_cb read_cb, void
 	return read < 0 ? read : 0;
 }
 
-SETTINGS_STATIC_HANDLER_DEFINE(tree, "tree", NULL, tree_set, NULL, NULL);
+#define MAX_BRIGHTNESS 100	/* cap for any colour channel an effect draws (0-255) */
+#define WIPE_PERIOD_MS 3000 /* time for one top-to-bottom pass */
+#define WIPE_WIDTH 30		/* half the band's thickness, in map units (0-255) */
 
+/* Wipe: a green band moves down the tree, brightest at its centre and
+ * fading to off at its edges. Fills pixels[]; the caller sends it.
+ */
+static void draw_wipe(int64_t now)
+{
+	/* The band's centre starts WIPE_WIDTH above the top (255) and ends
+	 * WIPE_WIDTH below the bottom (0), so it fully enters and leaves.
+	 * All maths is signed: centre goes negative near the end of a pass.
+	 */
+	const int32_t start = 255 + WIPE_WIDTH;
+	const int32_t travel = 255 + 2 * WIPE_WIDTH;
+	int32_t phase = (int32_t)(now % WIPE_PERIOD_MS);			/* 0 .. period-1 */
+	int32_t centre = start - (phase * travel) / WIPE_PERIOD_MS; /* multiply first */
+
+	for (int i = 0; i < STRIP_NUM_PIXELS; i++)
+	{
+		pixels[i] = (struct led_rgb){0}; /* off unless the band says otherwise */
+
+		if (!pixel_found(i))
+		{
+			continue;
+		}
+
+		int32_t y = map_live[i][1];
+		int32_t d = abs(y - centre);
+		if (d >= WIPE_WIDTH)
+		{
+			continue;
+		}
+
+		/* Linear fade: MAX_BRIGHTNESS at d = 0, 0 at d = WIPE_WIDTH. */
+		pixels[i].g = (uint8_t)(MAX_BRIGHTNESS * (WIPE_WIDTH - d) / WIPE_WIDTH);
+	}
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(tree, "tree", NULL, tree_set, NULL, NULL);
 int main(void)
 {
+	enum mode current_mode = MODE_PATTERN;
+	int64_t last_map_command = 0;
 	int rc;
 
 	if (device_is_ready(strip))
@@ -287,6 +340,8 @@ int main(void)
 			switch (got.type)
 			{
 			case CMD_LIGHT_PIXEL:
+				current_mode = MODE_MAPPING;
+				last_map_command = k_uptime_get();
 				memset(&pixels, 0x00, sizeof(pixels));
 				if (got.state)
 				{
@@ -303,6 +358,7 @@ int main(void)
 				else
 				{
 					LOG_INF("map committed: %d found", count_found());
+					current_mode = MODE_PATTERN;
 				}
 				break;
 			case CMD_SET_PATTERN:
@@ -314,6 +370,23 @@ int main(void)
 			if (rc)
 			{
 				LOG_ERR("couldn't update strip: %d", rc);
+			}
+		}
+		else
+		{
+			// no message so do pattern.
+			if (last_map_command < k_uptime_get() - 10000 && current_mode == MODE_MAPPING)
+			{
+				current_mode = MODE_PATTERN;
+			}
+			if (current_mode == MODE_PATTERN)
+			{
+				draw_wipe(k_uptime_get());
+				rc = led_strip_update_rgb(strip, pixels, STRIP_NUM_PIXELS);
+				if (rc)
+				{
+					LOG_ERR("couldn't update strip: %d", rc);
+				}
 			}
 		}
 	}
