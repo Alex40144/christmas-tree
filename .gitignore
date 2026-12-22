@@ -54,3 +54,15 @@ dkms.conf
 # debug information files
 *.dwo
 /frdm_mcxw71_blank/build
+
+# --- Zephyr / west workspace ---
+# Managed by west (re-create with `west update` from frdm_mcxw71_blank/west.yml)
+.west/
+zephyr/
+modules/
+bootloader/
+tools/
+
+# Build output
+build/
+build-*/
