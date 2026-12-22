@@ -195,13 +195,19 @@ function findSpot(frame, dark, threshold) {
   return { x: sumX / sumW, y: sumY / sumW };
 }
 
-function drawSpot(spot, isCurrent) {
-  if (!spot) return;
-  overlayCtx.beginPath();
-  overlayCtx.arc(spot.x, spot.y, isCurrent ? 6 : 3, 0, 2 * Math.PI);
-  overlayCtx.strokeStyle = isCurrent ? "#ff0" : "#0f0";
+// Redraw the overlay: every found pixel as a small green circle, and the
+// one just scanned (index `current`) as a larger yellow circle.
+function drawSpots(spots, current) {
+  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
   overlayCtx.lineWidth = 1.5;
-  overlayCtx.stroke();
+  spots.forEach((spot, n) => {
+    if (!spot) return;
+    const isCurrent = n === current;
+    overlayCtx.beginPath();
+    overlayCtx.arc(spot.x, spot.y, isCurrent ? 6 : 3, 0, 2 * Math.PI);
+    overlayCtx.strokeStyle = isCurrent ? "#ff0" : "#0f0";
+    overlayCtx.stroke();
+  });
 }
 
 /* ------------------------------------------------------------------ *
@@ -229,7 +235,6 @@ async function scan() {
   let completed = false;
   try {
     let dark = null;
-    let previous = null;
     for (let n = 0; n < NUM_PIXELS && !stopRequested; n++) {
       if (n % DARK_REFRESH_EVERY === 0) {
         await allOff();
@@ -240,9 +245,7 @@ async function scan() {
       spots[n] = spot;
       if (spot) foundCount++;
 
-      drawSpot(previous, false);
-      drawSpot(spot, true);
-      previous = spot;
+      drawSpots(spots, n);
       setScanStatus(`Pixel ${n + 1} / ${NUM_PIXELS}, found ${foundCount}`);
     }
     completed = !stopRequested;
