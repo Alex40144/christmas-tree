@@ -9,11 +9,10 @@ const SERVICE_UUID = "55555555-1234-5678-1234-56789abcdef5";
 // "On" lights only that pixel; "off" clears the whole strip.
 const LIGHT_UUID = "55555555-1234-5678-1234-56789abcdef4";
 
-// NOT IN THE FIRMWARE YET. Write: start id (uint16 LE), then up to 6 x (x, y, z) bytes.
+// Write: start id (uint16 LE), then up to 6 x (x, y, z) bytes.
+// Pieces must arrive in order starting at 0; the board commits the map
+// by itself once pixel 299 has arrived (no separate commit write).
 const MAP_DATA_UUID = "55555555-1234-5678-1234-56789abcdef6";
-
-// NOT IN THE FIRMWARE YET. Write 1 byte (0x01) = "upload complete, save it".
-const MAP_COMMIT_UUID = "55555555-1234-5678-1234-56789abcdef7";
 
 const NUM_PIXELS = 300;
 const PIXELS_PER_PACKET = 6; // 2 + 6 * 3 = 20 bytes, the default BLE write size
@@ -318,7 +317,6 @@ function showMapStatus() {
 async function uploadMap() {
   try {
     const dataChar = await service.getCharacteristic(MAP_DATA_UUID);
-    const commitChar = await service.getCharacteristic(MAP_COMMIT_UUID);
 
     for (let start = 0; start < NUM_PIXELS; start += PIXELS_PER_PACKET) {
       const count = Math.min(PIXELS_PER_PACKET, NUM_PIXELS - start);
@@ -329,11 +327,10 @@ async function uploadMap() {
       await gattWrite(dataChar, packet);
       setMapStatus(`Uploading… ${start + count} / ${NUM_PIXELS}`);
     }
-    await gattWrite(commitChar, new Uint8Array([1]));
-    setMapStatus("Uploaded and saved on the tree");
+    setMapStatus("Uploaded: the tree commits the map after the last piece");
   } catch (e) {
     const hint =
-      e.name === "NotFoundError" ? " (the map characteristics aren't in the firmware yet)" : "";
+      e.name === "NotFoundError" ? " (the map characteristic isn't in the firmware yet)" : "";
     setMapStatus("Upload failed: " + e.message + hint);
   }
 }

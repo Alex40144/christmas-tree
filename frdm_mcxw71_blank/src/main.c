@@ -67,8 +67,8 @@ static struct led_rgb pixels[STRIP_NUM_PIXELS];
 
 static const struct device *const strip = DEVICE_DT_GET(STRIP_NODE);
 
-static ssize_t write_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
-						 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+static ssize_t write_led_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+							 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
 	const uint8_t *data = buf;
 
@@ -94,15 +94,66 @@ static ssize_t write_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 	return len; /* tells the stack "accepted" */
 }
 
+static uint8_t map_staging[STRIP_NUM_PIXELS][3];
+static uint8_t map_live[STRIP_NUM_PIXELS][3];
+static uint16_t next_start = 0;
+static ssize_t write_map_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+							 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	const uint8_t *data = buf;
+
+	if (offset != 0 || len < 5 || (len - 2) % 3 != 0)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+	uint16_t pixel_id = sys_get_le16(data);
+	const uint8_t count = (len - 2) / 3;
+
+	if (pixel_id + count > STRIP_NUM_PIXELS)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_OUT_OF_RANGE);
+	}
+	if (pixel_id == 0)
+	{
+		next_start = 0;
+	}
+	if (pixel_id != next_start)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+	}
+	memcpy(map_staging + next_start, data + 2, count * 3);
+
+	if (next_start + count == STRIP_NUM_PIXELS)
+	{
+		struct q_msg m = {.type = CMD_COMMIT_MAP, .data = 0, .state = 0};
+		int err = k_msgq_put(&q, &m, K_NO_WAIT);
+		if (err != 0)
+		{
+			return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
+		}
+	}
+
+	next_start += count;
+	return len; /* tells the stack "accepted" */
+}
 static const struct bt_uuid_128 led_rqst_cmd_uuid = BT_UUID_INIT_128(
 	BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef4));
+
+static const struct bt_uuid_128 map_write_cmd_uuid = BT_UUID_INIT_128(
+	BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef6));
+
 static const struct bt_uuid_128 tree_svc_uuid = BT_UUID_INIT_128(TREE_SVC_UUID_VAL);
+
 BT_GATT_SERVICE_DEFINE(vnd_svc,
 					   BT_GATT_PRIMARY_SERVICE(&tree_svc_uuid),
 					   BT_GATT_CHARACTERISTIC(&led_rqst_cmd_uuid.uuid,
 											  BT_GATT_CHRC_WRITE,
 											  BT_GATT_PERM_WRITE,
-											  NULL, write_vnd, NULL), );
+											  NULL, write_led_vnd, NULL),
+					   BT_GATT_CHARACTERISTIC(&map_write_cmd_uuid.uuid,
+											  BT_GATT_CHRC_WRITE,
+											  BT_GATT_PERM_WRITE,
+											  NULL, write_map_vnd, NULL), );
 
 /* Start (or restart) connectable advertising. Used at boot and after every
  * disconnect: in Zephyr, advertising stops when a phone connects and does
@@ -202,6 +253,7 @@ int main(void)
 				}
 				break;
 			case CMD_COMMIT_MAP:
+				memcpy(map_live, map_staging, sizeof(map_live));
 				break;
 			case CMD_SET_PATTERN:
 				break;
