@@ -7,9 +7,13 @@ manifest:
   projects:
     - name: zephyr
       remote: zephyrproject-rtos
-      revision: main
+      # Pinned 2026-12-22 to the commit this project was developed on.
+      # Change deliberately (then run `west update`) to move to newer Zephyr.
+      revision: 7758828748dc8234c144f64670edcc5d1000fd01
       import:
         name-allowlist:
           - cmsis
           - cmsis_6
           - hal_nxp
+          - mbedtls
+          - tf-psa-crypto

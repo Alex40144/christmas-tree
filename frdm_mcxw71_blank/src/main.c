@@ -18,6 +18,26 @@ LOG_MODULE_REGISTER(main);
 #include <zephyr/device.h>
 #include <zephyr/drivers/spi.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <zephyr/sys/byteorder.h>
+enum q_type
+{
+	CMD_LIGHT_PIXEL,
+	CMD_COMMIT_MAP,
+	CMD_SET_PATTERN
+};
+struct q_msg
+{
+	enum q_type type;
+	uint16_t data;
+	uint8_t state;
+};
+
+K_MSGQ_DEFINE(q, sizeof(struct q_msg), 8, 4);
 
 #define STRIP_NODE DT_ALIAS(led_strip)
 
@@ -31,15 +51,79 @@ LOG_MODULE_REGISTER(main);
 
 #define RGB(_r, _g, _b) {.r = (_r), .g = (_g), .b = (_b)}
 
-static const struct led_rgb colors[] = {
+static const struct led_rgb colours[] = {
 	RGB(CONFIG_SAMPLE_LED_BRIGHTNESS, 0x00, 0x00), /* red */
 	RGB(0x00, CONFIG_SAMPLE_LED_BRIGHTNESS, 0x00), /* green */
 	RGB(0x00, 0x00, CONFIG_SAMPLE_LED_BRIGHTNESS), /* blue */
+};
+static const struct led_rgb map_colour = RGB(255, 255, 255);
+#define TREE_SVC_UUID_VAL BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef5)
+
+static const struct bt_data ad[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
+	BT_DATA_BYTES(BT_DATA_UUID128_ALL, TREE_SVC_UUID_VAL),
+};
+
+static const struct bt_data sd[] = {
+	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
 };
 
 static struct led_rgb pixels[STRIP_NUM_PIXELS];
 
 static const struct device *const strip = DEVICE_DT_GET(STRIP_NODE);
+
+static ssize_t write_vnd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+						 const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	const uint8_t *data = buf;
+
+	if (offset != 0 || len != 3)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+	uint16_t pixel_id = sys_get_le16(data);
+	uint8_t pixel_state = data[2];
+
+	if (pixel_id >= STRIP_NUM_PIXELS)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_OUT_OF_RANGE);
+	}
+
+	LOG_INF("pixel %u -> %u", pixel_id, pixel_state);
+	struct q_msg m = {.type = CMD_LIGHT_PIXEL, .data = pixel_id, .state = pixel_state};
+	int err = k_msgq_put(&q, &m, K_NO_WAIT);
+	if (err != 0)
+	{
+		return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
+	}
+	return len; /* tells the stack "accepted" */
+}
+
+static const struct bt_uuid_128 led_rqst_cmd_uuid = BT_UUID_INIT_128(
+	BT_UUID_128_ENCODE(0x55555555, 0x1234, 0x5678, 0x1234, 0x56789abcdef4));
+static const struct bt_uuid_128 tree_svc_uuid = BT_UUID_INIT_128(TREE_SVC_UUID_VAL);
+BT_GATT_SERVICE_DEFINE(vnd_svc,
+					   BT_GATT_PRIMARY_SERVICE(&tree_svc_uuid),
+					   BT_GATT_CHARACTERISTIC(&led_rqst_cmd_uuid.uuid,
+											  BT_GATT_CHRC_WRITE,
+											  BT_GATT_PERM_WRITE,
+											  NULL, write_vnd, NULL), );
+
+static void bt_ready(void)
+{
+	int err;
+
+	printk("Bluetooth initialized\n");
+
+	err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
+	if (err)
+	{
+		printk("Advertising failed to start (err %d)\n", err);
+		return;
+	}
+
+	printk("Advertising successfully started\n");
+}
 
 int main(void)
 {
@@ -56,24 +140,46 @@ int main(void)
 		return 0;
 	}
 
-	LOG_INF("Displaying pattern on strip");
+	int err;
+
+	err = bt_enable(NULL);
+	if (err != 0)
+	{
+		printk("Bluetooth init failed (err %d)\n", err);
+		return 0;
+	}
+
+	bt_ready();
+
 	while (1)
 	{
-		for (size_t cursor = 0; cursor < ARRAY_SIZE(pixels); cursor++)
+		struct q_msg got;
+		// read first item in queue.
+		err = k_msgq_get(&q, &got, K_MSEC(20));
+		if (err == 0)
 		{
 			memset(&pixels, 0x00, sizeof(pixels));
-			memcpy(&pixels[cursor], &colors[color], sizeof(struct led_rgb));
-
+			switch (got.type)
+			{
+			case CMD_LIGHT_PIXEL:
+				if (got.state)
+				{
+					pixels[got.data] = map_colour;
+				}
+				break;
+			case CMD_COMMIT_MAP:
+				break;
+			case CMD_SET_PATTERN:
+				break;
+			default:
+				LOG_INF("Unknown command");
+			}
 			rc = led_strip_update_rgb(strip, pixels, STRIP_NUM_PIXELS);
 			if (rc)
 			{
 				LOG_ERR("couldn't update strip: %d", rc);
 			}
-
-			k_sleep(DELAY_TIME);
 		}
-
-		color = (color + 1) % ARRAY_SIZE(colors);
 	}
 
 	return 0;
