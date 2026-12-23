@@ -25,21 +25,46 @@
       <label>Effect
         <select id="pat-effect">
           <option value="0">Wipe</option>
+          <option value="1">Bands</option>
         </select>
       </label>
       <label>Time per pass (s) <input id="pat-period" type="number" value="3" min="0.1" max="25.5" step="0.1" /></label>
-      <label>Direction
-        <select id="pat-direction">
-          <option value="0">Down</option>
-          <option value="1">Up</option>
-          <option value="2">Bounce</option>
-        </select>
-      </label>
-      <label>Band width (1-255) <input id="pat-width" type="number" value="30" min="1" max="255" /></label>
-      <div class="colours">
-        <label>Start <input id="pat-c1" type="color" value="#ff0000" /></label>
-        <label>Middle <input id="pat-c2" type="color" value="#00ff00" /></label>
-        <label>End <input id="pat-c3" type="color" value="#0000ff" /></label>
+
+      <div id="opts-wipe">
+        <label>Direction
+          <select id="pat-direction">
+            <option value="0">Down</option>
+            <option value="1">Up</option>
+            <option value="2">Bounce</option>
+          </select>
+        </label>
+        <label>Band width (1-255) <input id="pat-width" type="number" value="30" min="1" max="255" /></label>
+        <div class="colours">
+          <label>Start <input id="pat-c1" type="color" value="#ff0000" /></label>
+          <label>Middle <input id="pat-c2" type="color" value="#00ff00" /></label>
+          <label>End <input id="pat-c3" type="color" value="#0000ff" /></label>
+        </div>
+      </div>
+
+      <div id="opts-bands" hidden>
+        <label>Stripes move towards
+          <select id="bands-direction">
+            <option value="0">Top</option>
+            <option value="1">Top right</option>
+            <option value="2">Right</option>
+            <option value="3">Bottom right</option>
+            <option value="4">Bottom</option>
+            <option value="5">Bottom left</option>
+            <option value="6">Left</option>
+            <option value="7">Top left</option>
+          </select>
+        </label>
+        <label>Width A (1-255) <input id="bands-width-a" type="number" value="20" min="1" max="255" /></label>
+        <label>Width B (1-255) <input id="bands-width-b" type="number" value="40" min="1" max="255" /></label>
+        <div class="colours">
+          <label>Colour A <input id="bands-ca" type="color" value="#ff0000" /></label>
+          <label>Colour B <input id="bands-cb" type="color" value="#ffffff" /></label>
+        </div>
       </div>
       <button id="btn-pat-read">Read from tree</button>
       <button id="btn-pat-apply">Apply</button>
@@ -54,7 +79,7 @@
     </section>
 
     <section>
-      <h2>Scan (height only)</h2>
+      <h2>Scan (2D: height and left-right)</h2>
       <p class="hint">
         Dim the room, prop the phone so it can't move, and frame the whole tree.
       </p>
@@ -71,6 +96,6 @@
       <button id="btn-upload">Upload to tree</button>
     </section>
 
-    <script src="app.js?v=5"></script>
+    <script src="app.js?v=7"></script>
   </body>
 </html>

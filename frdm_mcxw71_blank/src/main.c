@@ -61,8 +61,15 @@ struct pattern
 			uint8_t mid_r, mid_g, mid_b;
 			uint8_t end_r, end_g, end_b;
 		} wipe;
+		struct bands_params
+		{
+			uint8_t direction, width_a, width_b;
+			uint8_t a_r, a_g, a_b;
+			uint8_t b_r, b_g, b_b;
+		} bands;
 	} params;
 };
+BUILD_ASSERT(sizeof(struct pattern) == 20, "pattern must be exactly 20 bytes: it is the BLE and flash format");
 
 K_MSGQ_DEFINE(q, sizeof(struct q_msg), 8, 4);
 
@@ -183,6 +190,18 @@ bool pattern_valid(const struct pattern *p)
 		if (p->params.wipe.width == 0)
 		{
 			// divide by 0 case.
+			return false;
+		}
+		break;
+	case 1:
+		// bands
+		if (p->params.bands.direction > 7)
+		{
+			return false;
+		}
+		if (p->params.bands.width_a == 0 || p->params.bands.width_b == 0)
+		{
+			// divide by 0 case
 			return false;
 		}
 		break;
@@ -391,6 +410,18 @@ enum wipe_direction
 	WIPE_BOUNCE = 2, /* down then back up; each leg takes one period */
 };
 
+enum band_direction
+{
+	DIR_TOP,
+	DIR_TOP_RIGHT,
+	DIR_RIGHT,
+	DIR_BOTTOM_RIGHT,
+	DIR_BOTTOM,
+	DIR_BOTTOM_LEFT,
+	DIR_LEFT,
+	DIR_TOP_LEFT
+};
+
 /* Blend one colour channel from a to b. t runs 0..255: 0 gives a, 255 gives b.
  * Signed maths because (b - a) is negative when the channel fades down.
  */
@@ -502,6 +533,61 @@ static void draw_wipe(int64_t now)
 	}
 }
 
+static const int16_t direction_mapping[8][2] = {
+	{0, 256},
+	{181, 181},
+	{256, 0},
+	{181, -181},
+	{0, -256},
+	{-181, -181},
+	{-256, 0},
+	{-181, 181}};
+
+static void draw_band(int64_t now)
+{
+	const uint8_t width_a = pattern_live.params.bands.width_a;
+	const uint8_t width_b = pattern_live.params.bands.width_b;
+	const int32_t period_ms = pattern_live.period * 100; /* up to 25500: too big for uint8_t */
+	const uint8_t direction = pattern_live.params.bands.direction;
+
+	const int32_t repeat = width_a + width_b;
+
+	const int32_t dx = direction_mapping[direction][0];
+	const int32_t dy = direction_mapping[direction][1];
+
+	int32_t phase = (int32_t)(now % (period_ms));
+
+	int32_t offset = (phase * repeat) / period_ms;
+
+	int32_t a_r = pattern_live.params.bands.a_r * MAX_BRIGHTNESS / 255;
+	int32_t a_g = pattern_live.params.bands.a_g * MAX_BRIGHTNESS / 255;
+	int32_t a_b = pattern_live.params.bands.a_b * MAX_BRIGHTNESS / 255;
+
+	int32_t b_r = pattern_live.params.bands.b_r * MAX_BRIGHTNESS / 255;
+	int32_t b_g = pattern_live.params.bands.b_g * MAX_BRIGHTNESS / 255;
+	int32_t b_b = pattern_live.params.bands.b_b * MAX_BRIGHTNESS / 255;
+
+	for (int i = 0; i < STRIP_NUM_PIXELS; i++)
+	{
+		pixels[i] = (struct led_rgb){0}; /* off unless the band says otherwise */
+
+		if (!pixel_found(i))
+		{
+			continue;
+		}
+
+		int32_t x = map_live[i][0] - 128;
+		int32_t y = map_live[i][1];
+		int32_t s = (x * dx + y * dy) / 256;
+
+		int32_t m = (s - offset + 1024) % repeat;
+
+		pixels[i].r = m < width_a ? a_r : b_r;
+		pixels[i].g = m < width_a ? a_g : b_g;
+		pixels[i].b = m < width_a ? a_b : b_b;
+	}
+}
+
 SETTINGS_STATIC_HANDLER_DEFINE(tree, "tree", NULL, tree_set, NULL, NULL);
 int main(void)
 {
@@ -606,6 +692,10 @@ int main(void)
 				{
 				case 0:
 					draw_wipe(k_uptime_get());
+					break;
+				case 1:
+					draw_band(k_uptime_get());
+					break;
 				}
 				rc = led_strip_update_rgb(strip, pixels, STRIP_NUM_PIXELS);
 				if (rc)

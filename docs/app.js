@@ -15,15 +15,22 @@ const LIGHT_UUID = "55555555-1234-5678-1234-56789abcdef4";
 const MAP_DATA_UUID = "55555555-1234-5678-1234-56789abcdef6";
 
 // Read/write the 20-byte pattern settings:
-//   byte 0      effect id (0 = wipe)
+//   byte 0      effect id (0 = wipe, 1 = bands)
 //   byte 1      period, 100 ms units, 1..255 (bigger = slower)
-//   then effect-specific. Wipe:
-//   byte 2      direction 0 = down, 1 = up, 2 = bounce
-//   byte 3      band width: half the band's thickness in map units, 1..255
-//   bytes 4-6   start colour R G B
-//   bytes 7-9   mid colour   R G B
-//   bytes 10-12 end colour   R G B
-//   bytes 13-19 spare (sent as 0)
+//   then effect-specific. Unused bytes are sent as 0.
+//   Wipe (0):
+//     byte 2      direction 0 = down, 1 = up, 2 = bounce
+//     byte 3      band width: half the band's thickness in map units, 1..255
+//     bytes 4-6   start colour R G B
+//     bytes 7-9   mid colour   R G B
+//     bytes 10-12 end colour   R G B
+//   Bands (1):
+//     byte 2      direction the stripes move: 0 = top, then clockwise in
+//                 45 degree steps (1 = top right ... 7 = top left)
+//     byte 3      width of stripe A, map units, 1..255
+//     byte 4      width of stripe B, map units, 1..255
+//     bytes 5-7   colour A R G B
+//     bytes 8-10  colour B R G B
 // The board rejects a write that isn't exactly 20 bytes or fails its checks.
 const PATTERN_UUID = "55555555-1234-5678-1234-56789abcdef7";
 const PATTERN_LEN = 20;
@@ -295,31 +302,42 @@ async function scan() {
   updateButtons();
 }
 
-// Turn screen positions into map bytes. Height only: the lowest found pixel
-// gets y = 0 and the highest y = 255. x and z are set to 128 (the trunk axis)
-// because a single view can't measure depth.
+// Turn screen positions into map bytes, in 2D (one camera view):
+//   y = height: the lowest found pixel gets 0, the highest 255.
+//   x = left-right, on the SAME scale as y (so circles on the tree stay
+//       circles in the map), centred on 128 = middle of the tree.
+//       Left on screen = smaller x. Clamped to 0..255.
+//   z = 128 for every found pixel: one view can't measure depth.
 //
-// "Not found" is (0, 0, 0). A found pixel always has x = 128, so it can never
-// be mistaken for "not found", even at y = 0.
+// "Not found" is (0, 0, 0). A found pixel always has z = 128, so it can never
+// be mistaken for "not found", even at x = 0 and y = 0.
 function buildMap(spots, foundCount) {
-  const ys = spots.filter(Boolean).map((s) => s.y);
-  if (ys.length < 2) {
-    setScanStatus(`Only ${ys.length} pixels found. Check the camera view and threshold.`);
+  const found = spots.filter(Boolean);
+  if (found.length < 2) {
+    setScanStatus(`Only ${found.length} pixels found. Check the camera view and threshold.`);
     return;
   }
+  const ys = found.map((s) => s.y);
+  const xs = found.map((s) => s.x);
   const top = Math.min(...ys); // screen y counts downwards, so the top is the smallest
   const bottom = Math.max(...ys);
+  const centreX = (Math.min(...xs) + Math.max(...xs)) / 2;
+  const unitsPerScreenPixel = 255 / (bottom - top); // shared by x and y
 
+  const clamp = (v) => Math.min(255, Math.max(0, Math.round(v)));
   const result = new Uint8Array(NUM_PIXELS * 3); // all zeros = all "not found"
   spots.forEach((s, n) => {
     if (!s) return;
-    result[n * 3] = 128;
-    result[n * 3 + 1] = Math.round(((bottom - s.y) / (bottom - top)) * 255);
+    result[n * 3] = clamp(128 + (s.x - centreX) * unitsPerScreenPixel);
+    result[n * 3 + 1] = clamp((bottom - s.y) * unitsPerScreenPixel);
     result[n * 3 + 2] = 128;
   });
 
   map = result;
   localStorage.setItem("tree-map", JSON.stringify(Array.from(map)));
+  // Keep the raw screen positions too, so the map can be rebuilt differently
+  // later without rescanning.
+  localStorage.setItem("tree-spots", JSON.stringify(spots));
   setScanStatus(`Scan complete: ${foundCount} of ${NUM_PIXELS} pixels found.`);
   showMapStatus();
 }
@@ -340,8 +358,17 @@ function showMapStatus() {
     return;
   }
   let found = 0;
-  for (let n = 0; n < NUM_PIXELS; n++) if (map[n * 3] !== 0) found++;
-  setMapStatus(`Map ready: ${found} of ${NUM_PIXELS} pixels placed (saved on this phone)`);
+  let minX = 255;
+  let maxX = 0;
+  for (let n = 0; n < NUM_PIXELS; n++) {
+    if (map[n * 3] === 0 && map[n * 3 + 1] === 0 && map[n * 3 + 2] === 0) continue;
+    found++;
+    minX = Math.min(minX, map[n * 3]);
+    maxX = Math.max(maxX, map[n * 3]);
+  }
+  // A map from the old height-only scan has every x = 128.
+  const kind = found && minX === 128 && maxX === 128 ? "height only" : `2D, x ${minX}-${maxX}`;
+  setMapStatus(`Map ready: ${found} of ${NUM_PIXELS} pixels placed, ${kind} (saved on this phone)`);
 }
 
 /* ------------------------------------------------------------------ *
@@ -376,28 +403,56 @@ const rgbToHex = (r, g, b) => "#" + [r, g, b].map((v) => v.toString(16).padStart
 
 // Form -> 20 bytes. Only sent when Apply is pressed, so dragging a colour
 // picker doesn't cause a flood of writes (each one is saved to flash).
+const byteInput = (id) => Math.min(255, Math.max(1, Math.round(Number($(id).value))));
+
 function encodePattern() {
   const bytes = new Uint8Array(PATTERN_LEN); // spare bytes stay 0
+  const effect = Number($("pat-effect").value);
   const seconds = Number($("pat-period").value);
-  bytes[0] = Number($("pat-effect").value);
+  bytes[0] = effect;
   bytes[1] = Math.min(255, Math.max(1, Math.round(seconds * 10)));
-  bytes[2] = Number($("pat-direction").value);
-  bytes[3] = Math.min(255, Math.max(1, Math.round(Number($("pat-width").value))));
-  bytes.set(hexToRgb($("pat-c1").value), 4);
-  bytes.set(hexToRgb($("pat-c2").value), 7);
-  bytes.set(hexToRgb($("pat-c3").value), 10);
+  if (effect === 0) {
+    bytes[2] = Number($("pat-direction").value);
+    bytes[3] = byteInput("pat-width");
+    bytes.set(hexToRgb($("pat-c1").value), 4);
+    bytes.set(hexToRgb($("pat-c2").value), 7);
+    bytes.set(hexToRgb($("pat-c3").value), 10);
+  } else if (effect === 1) {
+    bytes[2] = Number($("bands-direction").value);
+    bytes[3] = byteInput("bands-width-a");
+    bytes[4] = byteInput("bands-width-b");
+    bytes.set(hexToRgb($("bands-ca").value), 5);
+    bytes.set(hexToRgb($("bands-cb").value), 8);
+  }
   return bytes;
 }
 
-// 20 bytes -> form.
+// 20 bytes -> form. Only the chosen effect's fields are filled in; the
+// other effect's fields keep whatever they had.
 function showPattern(bytes) {
   $("pat-effect").value = String(bytes[0]);
   $("pat-period").value = (bytes[1] / 10).toFixed(1);
-  $("pat-direction").value = String(bytes[2]);
-  $("pat-width").value = String(bytes[3]);
-  $("pat-c1").value = rgbToHex(bytes[4], bytes[5], bytes[6]);
-  $("pat-c2").value = rgbToHex(bytes[7], bytes[8], bytes[9]);
-  $("pat-c3").value = rgbToHex(bytes[10], bytes[11], bytes[12]);
+  if (bytes[0] === 0) {
+    $("pat-direction").value = String(bytes[2]);
+    $("pat-width").value = String(bytes[3]);
+    $("pat-c1").value = rgbToHex(bytes[4], bytes[5], bytes[6]);
+    $("pat-c2").value = rgbToHex(bytes[7], bytes[8], bytes[9]);
+    $("pat-c3").value = rgbToHex(bytes[10], bytes[11], bytes[12]);
+  } else if (bytes[0] === 1) {
+    $("bands-direction").value = String(bytes[2]);
+    $("bands-width-a").value = String(bytes[3]);
+    $("bands-width-b").value = String(bytes[4]);
+    $("bands-ca").value = rgbToHex(bytes[5], bytes[6], bytes[7]);
+    $("bands-cb").value = rgbToHex(bytes[8], bytes[9], bytes[10]);
+  }
+  showEffectOptions();
+}
+
+// Show only the options that belong to the chosen effect.
+function showEffectOptions() {
+  const effect = Number($("pat-effect").value);
+  $("opts-wipe").hidden = effect !== 0;
+  $("opts-bands").hidden = effect !== 1;
 }
 
 async function readPattern() {
@@ -474,6 +529,7 @@ $("btn-stop").addEventListener("click", () => (stopRequested = true));
 $("btn-upload").addEventListener("click", uploadMap);
 $("btn-pat-read").addEventListener("click", readPattern);
 $("btn-pat-apply").addEventListener("click", applyPattern);
+$("pat-effect").addEventListener("change", showEffectOptions);
 
 if (!navigator.bluetooth) {
   setStatus("Web Bluetooth isn't available here. Use Chrome on Android.");
