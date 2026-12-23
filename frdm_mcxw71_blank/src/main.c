@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #define LOG_LEVEL 4
 #include <zephyr/logging/log.h>
@@ -26,6 +27,8 @@ LOG_MODULE_REGISTER(main);
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/settings/settings.h>
+
+#define PI_F 3.14159265358979323846f
 
 enum q_type
 {
@@ -67,6 +70,12 @@ struct pattern
 			uint8_t a_r, a_g, a_b;
 			uint8_t b_r, b_g, b_b;
 		} bands;
+		struct helix_params
+		{
+			uint8_t direction, num_stripes, width_a, width_b;
+			uint8_t a_r, a_g, a_b;
+			uint8_t b_r, b_g, b_b;
+		} helix;
 	} params;
 };
 BUILD_ASSERT(sizeof(struct pattern) == 20, "pattern must be exactly 20 bytes: it is the BLE and flash format");
@@ -200,6 +209,23 @@ bool pattern_valid(const struct pattern *p)
 			return false;
 		}
 		if (p->params.bands.width_a == 0 || p->params.bands.width_b == 0)
+		{
+			// divide by 0 case
+			return false;
+		}
+		break;
+	case 2:
+		// helix
+		if (p->params.helix.direction > 3)
+		{
+			return false;
+		}
+		if (p->params.helix.num_stripes < 1 || p->params.helix.num_stripes > 4)
+		{
+			// 0 would just be horizontal bands
+			return false;
+		}
+		if (p->params.helix.width_a == 0 || p->params.helix.width_b == 0)
 		{
 			// divide by 0 case
 			return false;
@@ -367,6 +393,18 @@ static int count_found(void)
 	}
 	return count;
 }
+
+static uint8_t pixel_angle[STRIP_NUM_PIXELS];
+static void compute_pixel_angles(void)
+{
+	for (int i = 0; i < STRIP_NUM_PIXELS; i++)
+	{
+		const float angle = atan2f(map_live[i][0] - 128, map_live[i][2] - 128);
+		const int32_t mapped_angle = lroundf(angle * (256.0f / (2.0f * PI_F)));
+		pixel_angle[i] = mapped_angle;
+	}
+}
+
 static int tree_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
 	const char *next;
@@ -588,6 +626,73 @@ static void draw_band(int64_t now)
 	}
 }
 
+/* Helix direction byte: bit 0 = travel, bit 1 = lean.
+ *   0 = "/" moving up     1 = "/" moving down
+ *   2 = "\" moving up     3 = "\" moving down
+ * Lean is as seen from the front camera. It follows from pixel_angle's
+ * convention (0 = front, 64 = right of the trunk), so check it on the tree.
+ */
+#define HELIX_DOWN 0x01
+#define HELIX_BACKSLASH 0x02
+
+static void draw_helix(int64_t now)
+{
+	const struct helix_params *h = &pattern_live.params.helix;
+	const int32_t period_ms = pattern_live.period * 100;
+	const int32_t repeat = h->width_a + h->width_b; /* up to 510 */
+
+	/* One trip round the tree climbs exactly num_stripes repeats, so the
+	 * stripes line up where pixel_angle wraps from 255 to 0: no seam.
+	 * "/" rises to the right; going right increases the angle, so the
+	 * angle term must be subtracted for "/".
+	 */
+	const int32_t pitch = h->num_stripes * repeat; /* up to 2040 */
+	const int32_t lean = (h->direction & HELIX_BACKSLASH) ? 1 : -1;
+
+	const int32_t phase = (int32_t)(now % period_ms);
+	int32_t offset = (phase * repeat) / period_ms; /* 25500 * 510: fits int32_t */
+	if (h->direction & HELIX_DOWN)
+	{
+		offset = -offset;
+	}
+
+	const int32_t a_r = h->a_r * MAX_BRIGHTNESS / 255;
+	const int32_t a_g = h->a_g * MAX_BRIGHTNESS / 255;
+	const int32_t a_b = h->a_b * MAX_BRIGHTNESS / 255;
+	const int32_t b_r = h->b_r * MAX_BRIGHTNESS / 255;
+	const int32_t b_g = h->b_g * MAX_BRIGHTNESS / 255;
+	const int32_t b_b = h->b_b * MAX_BRIGHTNESS / 255;
+
+	for (int i = 0; i < STRIP_NUM_PIXELS; i++)
+	{
+		pixels[i] = (struct led_rgb){0};
+
+		if (!pixel_found(i))
+		{
+			continue;
+		}
+
+		const int32_t y = map_live[i][1];
+		const int32_t angle = pixel_angle[i]; /* 0-255 = one turn */
+
+		/* multiply before dividing: 255 * 2040 = 520200, fine for int32_t */
+		const int32_t s = y + lean * (angle * pitch) / 256;
+
+		/* s can be negative (down to about -2000), and C's % keeps the sign
+		 * of the left side, so fold it back into 0..repeat-1.
+		 */
+		int32_t m = (s - offset) % repeat;
+		if (m < 0)
+		{
+			m += repeat;
+		}
+
+		pixels[i].r = m < h->width_a ? a_r : b_r;
+		pixels[i].g = m < h->width_a ? a_g : b_g;
+		pixels[i].b = m < h->width_a ? a_b : b_b;
+	}
+}
+
 SETTINGS_STATIC_HANDLER_DEFINE(tree, "tree", NULL, tree_set, NULL, NULL);
 int main(void)
 {
@@ -616,6 +721,8 @@ int main(void)
 		LOG_WRN("Error loading settings, %d", err);
 	}
 	LOG_INF("map loaded: %d found", count_found());
+
+	compute_pixel_angles();
 
 	err = bt_enable(NULL);
 	if (err != 0)
@@ -656,6 +763,7 @@ int main(void)
 					LOG_INF("map committed: %d found", count_found());
 					current_mode = MODE_PATTERN;
 				}
+				compute_pixel_angles();
 				break;
 			case CMD_SET_PATTERN:
 				pattern_live = pattern_staging;
@@ -695,6 +803,9 @@ int main(void)
 					break;
 				case 1:
 					draw_band(k_uptime_get());
+					break;
+				case 2:
+					draw_helix(k_uptime_get());
 					break;
 				}
 				rc = led_strip_update_rgb(strip, pixels, STRIP_NUM_PIXELS);

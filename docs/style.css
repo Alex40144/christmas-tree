@@ -35,6 +35,13 @@ select {
   height: 2em;
 }
 
+#map-preview {
+  display: block;
+  width: 100%;
+  background: #111;
+  margin: 0.4em 0;
+}
+
 .hint {
   color: #555;
   font-size: 0.9rem;

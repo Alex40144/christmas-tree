@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Christmas Tree</title>
-    <link rel="stylesheet" href="style.css?v=2" />
+    <link rel="stylesheet" href="style.css?v=3" />
   </head>
   <body>
     <h1>Christmas Tree</h1>
@@ -26,6 +26,7 @@
         <select id="pat-effect">
           <option value="0">Wipe</option>
           <option value="1">Bands</option>
+          <option value="2">Helix</option>
         </select>
       </label>
       <label>Time per pass (s) <input id="pat-period" type="number" value="3" min="0.1" max="25.5" step="0.1" /></label>
@@ -66,6 +67,31 @@
           <label>Colour B <input id="bands-cb" type="color" value="#ffffff" /></label>
         </div>
       </div>
+
+      <div id="opts-helix" hidden>
+        <label>Stripe slope and travel
+          <select id="helix-direction">
+            <option value="0">/ moving up</option>
+            <option value="1">/ moving down</option>
+            <option value="2">\ moving up</option>
+            <option value="3">\ moving down</option>
+          </select>
+        </label>
+        <label>Stripes around the tree
+          <select id="helix-stripes">
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3" selected>3</option>
+            <option value="4">4</option>
+          </select>
+        </label>
+        <label>Width A (1-255) <input id="helix-width-a" type="number" value="20" min="1" max="255" /></label>
+        <label>Width B (1-255) <input id="helix-width-b" type="number" value="40" min="1" max="255" /></label>
+        <div class="colours">
+          <label>Colour A <input id="helix-ca" type="color" value="#ff0000" /></label>
+          <label>Colour B <input id="helix-cb" type="color" value="#ffffff" /></label>
+        </div>
+      </div>
       <button id="btn-pat-read">Read from tree</button>
       <button id="btn-pat-apply">Apply</button>
       <p id="pat-status"></p>
@@ -79,23 +105,40 @@
     </section>
 
     <section>
-      <h2>Scan (2D: height and left-right)</h2>
+      <h2>Scan (3D, several views)</h2>
       <p class="hint">
-        Dim the room, prop the phone so it can't move, and frame the whole tree.
+        Dim the room. Scan the tree from each position below, walking round it
+        on a half circle: same distance and the same camera height (about half
+        way up the tree) every time. Prop the phone so it can't move during a
+        scan, and frame the whole tree. Angles are as you face the tree from
+        the front. One view gives a flat 2D map; two or more give 3D.
       </p>
+      <label>View
+        <select id="scan-view">
+          <option value="-90">90° left</option>
+          <option value="-45">45° left</option>
+          <option value="0" selected>Front</option>
+          <option value="45">45° right</option>
+          <option value="90">90° right</option>
+        </select>
+      </label>
       <label>Settle time (ms) <input id="settle" type="number" value="300" min="50" step="50" /></label>
       <label>Threshold <input id="threshold" type="number" value="60" min="5" /></label>
-      <button id="btn-scan">Start scan</button>
+      <button id="btn-scan">Scan this view</button>
       <button id="btn-stop">Stop</button>
+      <button id="btn-clear-views">Forget all views</button>
       <p id="scan-status"></p>
+      <p id="views-status"></p>
     </section>
 
     <section>
       <h2>Map</h2>
       <p id="map-status">No map yet</p>
+      <p class="hint">Preview: front view (left), seen from above (right; front of tree at the bottom).</p>
+      <canvas id="map-preview" width="512" height="256"></canvas>
       <button id="btn-upload">Upload to tree</button>
     </section>
 
-    <script src="app.js?v=7"></script>
+    <script src="app.js?v=9"></script>
   </body>
 </html>
